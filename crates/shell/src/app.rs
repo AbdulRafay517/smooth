@@ -200,6 +200,9 @@ pub struct App {
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
     reached: Vec<isize>,
+    /// Where the fingers are over the switcher, and how far they went before it was there.
+    pub fingers: Option<smooth_core::touchpad::Pointer>,
+    pub pending: (f32, f32),
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
@@ -310,6 +313,8 @@ impl App {
             tray_menu: None,
             covered: vec![],
             reached: vec![],
+            fingers: None,
+            pending: (0.0, 0.0),
             revealed: None,
             game: false,
             visible: true,

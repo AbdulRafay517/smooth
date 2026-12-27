@@ -144,12 +144,34 @@ pub fn restore() {
 struct Pad {
     device: isize,
     data: Vec<u64>,
-    fingers: Vec<(u16, i32, i32)>,
+    /// For each finger: its collection, and the range of its place across and down.
+    fingers: Vec<(u16, Range, Range)>,
+}
+/// The smallest and the largest value a touchpad gives for a place, and how many millimetres lie between them.
+type Range = (i32, i32, f32);
+
+/// The size a touchpad gives for one axis, in millimetres. A touchpad that does not say is taken to be a common one.
+fn millimetres(c: &HIDP_VALUE_CAPS, fallback: f32) -> f32 {
+    // The exponent is four bits with a sign; the unit is centimetres or inches.
+    let exp = (c.UnitsExp & 0xF) as i32;
+    let exp = if exp > 7 { exp - 16 } else { exp };
+    let per = match c.Units & 0xFF {
+        0x11 => 10.0,
+        0x13 => 25.4,
+        _ => return fallback,
+    };
+    let mm = (c.PhysicalMax - c.PhysicalMin) as f32 * 10f32.powi(exp) * per;
+    if (20.0..400.0).contains(&mm) {
+        mm
+    } else {
+        fallback
+    }
 }
 const GENERIC: u16 = 1;
 const DIGITIZER: u16 = 0xD;
 const TOUCHPAD: u16 = 5;
 const X: u16 = 0x30;
+const Y: u16 = 0x31;
 const TIP: u16 = 0x42;
 const CONTACTS: u16 = 0x54;
 
@@ -170,7 +192,14 @@ impl Pad {
             HidP_GetValueCaps(HidP_Input, values.as_mut_ptr(), &mut n, p).ok().ok()?;
             values.truncate(n as usize);
             let usage = |c: &HIDP_VALUE_CAPS| if c.IsRange { c.Anonymous.Range.UsageMin } else { c.Anonymous.NotRange.Usage };
-            let fingers = values.iter().filter(|c| c.UsagePage == GENERIC && usage(c) == X && c.LogicalMax > c.LogicalMin).map(|c| (c.LinkCollection, c.LogicalMin, c.LogicalMax)).collect();
+            let range = |link: u16, axis: u16| {
+                values
+                    .iter()
+                    .find(|c| c.UsagePage == GENERIC && usage(c) == axis && c.LinkCollection == link && c.LogicalMax > c.LogicalMin)
+                    .map(|c| (c.LogicalMin, c.LogicalMax, millimetres(c, if axis == X { 105.0 } else { 70.0 })))
+            };
+            let fingers =
+                values.iter().filter(|c| c.UsagePage == GENERIC && usage(c) == X).filter_map(|c| Some((c.LinkCollection, range(c.LinkCollection, X)?, range(c.LinkCollection, Y)?))).collect();
             Some(Pad { device: device.0 as isize, data, fingers })
         }
     }
@@ -179,12 +208,16 @@ impl Pad {
         unsafe {
             let mut count = 0;
             let _ = HidP_GetUsageValue(HidP_Input, DIGITIZER, None, CONTACTS, &mut count, p, r);
-            let contacts = self.fingers.iter().filter_map(|&(link, min, max)| {
-                let mut x = 0;
-                HidP_GetUsageValue(HidP_Input, GENERIC, Some(link), X, &mut x, p, r).ok().ok()?;
+            let contacts = self.fingers.iter().filter_map(|&(link, across, down)| {
+                let at = |axis: u16, (min, max, mm): Range| {
+                    let mut v = 0;
+                    HidP_GetUsageValue(HidP_Input, GENERIC, Some(link), axis, &mut v, p, r).ok().ok()?;
+                    Some((v as i32 - min) as f32 / (max - min) as f32 * mm)
+                };
+                let (x, y) = (at(X, across)?, at(Y, down)?);
                 let (mut on, mut n) = ([0; 8], 8);
                 let touches = HidP_GetUsages(HidP_Input, DIGITIZER, Some(link), on.as_mut_ptr(), &mut n, p, r).is_ok() && on[..n as usize].contains(&TIP);
-                Some((touches, (x as i32 - min) as f32 / (max - min) as f32))
+                Some((touches, x, y))
             });
             swipe.report(count, contacts)
         }
@@ -219,7 +252,7 @@ fn listen(post: &Post<Key>) -> Result<()> {
                 if m.message == WM_INPUT {
                     SetTimer(Some(h), 1, QUIET, None);
                     match input(HRAWINPUT(m.lParam.0 as _), &mut pad, &mut swipe) {
-                        Some(Move::Step(back)) if keys::SWIPING.load(Relaxed) => post(Key::Switch(back)),
+                        Some(Move::By(dx, dy)) if keys::SWIPING.load(Relaxed) => post(Key::SwipeBy(dx, dy)),
                         Some(Move::Lift) => break,
                         _ => {}
                     }

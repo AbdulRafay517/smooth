@@ -1,5 +1,6 @@
 //! The touchpad gestures of Windows that belong to Smooth. Windows recognises them itself and tells nobody, but it can
 //! press a key for a gesture. So those that have a counterpart here are set to keys that the keyboard hook waits for.
+use crate::Rect;
 use serde::{Deserialize, Serialize};
 
 /// F21 to F24: hardly any keyboard has them, and Windows takes no key without a place on one.
@@ -131,13 +132,16 @@ impl Saved {
     }
 }
 
-/// How far the fingers go from one window to the next, as a part of the width of the touchpad.
-const STEP: f32 = 0.12;
+/// How far the fingers go for the next column and the next row, in millimetres. Measured against Windows' own switcher on
+/// a precision touchpad: with these, a pointer that starts in the middle of the chosen window picks the same windows as
+/// Windows did for more than nine moves in ten.
+const COLUMN: f32 = 6.2;
+const ROW: f32 = 5.2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Move {
-    /// To the next window; `true` goes backwards.
-    Step(bool),
+    /// The fingers went this far, right and down, in millimetres.
+    By(f32, f32),
     Lift,
 }
 
@@ -147,27 +151,30 @@ pub struct Swipe {
     /// Contacts still to come. Some touchpads report all fingers at once, others one by one.
     missing: u32,
     down: u32,
-    sum: f32,
+    sum: (f32, f32),
     /// How many there were last, and the middle between them.
-    last: (u32, f32),
-    moved: f32,
+    last: (u32, f32, f32),
+    /// How many there were the time before. A thumb that has just come down still presses harder once more and pulls the
+    /// middle along; one that has gone leaves the fingers where they are.
+    before: u32,
 }
 impl Swipe {
-    /// One report: how many contacts it begins with, 0 when it goes on with the last one, and for each whether it touches and
-    /// how far to the right it is, from 0 to 1.
-    pub fn report(&mut self, count: u32, contacts: impl IntoIterator<Item = (bool, f32)>) -> Option<Move> {
+    /// One report: how many contacts it begins with, 0 when it goes on with the last one, and for each whether it touches,
+    /// how far to the right it is and how far down, in millimetres.
+    pub fn report(&mut self, count: u32, contacts: impl IntoIterator<Item = (bool, f32, f32)>) -> Option<Move> {
         if count > 0 {
-            (self.missing, self.down, self.sum) = (count, 0, 0.0);
+            (self.missing, self.down, self.sum) = (count, 0, (0.0, 0.0));
         }
         if self.missing == 0 {
             // Came in halfway.
             return None;
         }
-        for (touches, x) in contacts.into_iter().take(self.missing as usize) {
+        for (touches, x, y) in contacts.into_iter().take(self.missing as usize) {
             self.missing -= 1;
             if touches {
                 self.down += 1;
-                self.sum += x;
+                self.sum.0 += x;
+                self.sum.1 += y;
             }
         }
         if self.missing > 0 {
@@ -176,17 +183,43 @@ impl Swipe {
         if self.down == 0 {
             return Some(Move::Lift);
         }
-        let x = self.sum / self.down as f32;
+        let (x, y) = (self.sum.0 / self.down as f32, self.sum.1 / self.down as f32);
         // With a thumb more or a finger less the middle is somewhere else, and nobody has moved.
-        let (fingers, before) = std::mem::replace(&mut self.last, (self.down, x));
-        if fingers == self.down && fingers >= 3 {
-            self.moved += x - before;
-        }
-        (self.moved.abs() >= STEP).then(|| {
-            let back = self.moved < 0.0;
-            self.moved -= STEP.copysign(self.moved);
-            Move::Step(back)
-        })
+        let (fingers, bx, by) = std::mem::replace(&mut self.last, (self.down, x, y));
+        let was = std::mem::replace(&mut self.before, fingers);
+        let settled = was == 0 || was >= fingers;
+        (fingers == self.down && settled && fingers >= 3 && (x, y) != (bx, by)).then_some(Move::By(x - bx, y - by))
+    }
+}
+
+/// A place over the windows of the switcher that the fingers move, the way Windows does it: a column or a row for so many
+/// millimetres, both at once, and no further than the edge. The window under it is the chosen one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pointer {
+    x: f32,
+    y: f32,
+}
+impl Pointer {
+    /// In the middle of window `at`.
+    pub fn new(tiles: &[Rect], at: usize) -> Option<Pointer> {
+        let t = tiles.get(at)?;
+        Some(Pointer { x: t.cx(), y: t.y + t.h / 2.0 })
+    }
+    /// Move by what the fingers did, and say which window is under it now.
+    pub fn by(&mut self, tiles: &[Rect], dx: f32, dy: f32) -> Option<usize> {
+        let first = tiles.first()?;
+        // A column is from one window to the next in the first row, a row from the first row to the second.
+        let column = tiles.get(1).filter(|t| (t.y - first.y).abs() < 1.0).map_or(first.w, |t| t.cx() - first.cx());
+        let row = tiles.iter().find(|t| t.y - first.y >= 1.0).map_or(first.h, |t| t.y - first.y);
+        let (left, right) = tiles.iter().fold((f32::MAX, f32::MIN), |(l, r), t| (l.min(t.x), r.max(t.x + t.w)));
+        let (top, bottom) = tiles.iter().fold((f32::MAX, f32::MIN), |(u, d), t| (u.min(t.y), d.max(t.y + t.h)));
+        self.x = (self.x + dx / COLUMN * column).clamp(left, right - 0.5);
+        self.y = (self.y + dy / ROW * row).clamp(top, bottom - 0.5);
+        let (x, y) = (self.x, self.y);
+        // In a gap, or beside a short row: the nearest window in the row it is in, then across.
+        let gap = |from: f32, to: f32, v: f32| (from - v).max(v - to).max(0.0);
+        let away = |t: &Rect| (gap(t.y, t.y + t.h, y), gap(t.x, t.x + t.w, x));
+        (0..tiles.len()).min_by(|a, b| away(&tiles[*a]).partial_cmp(&away(&tiles[*b])).unwrap_or(std::cmp::Ordering::Equal))
     }
 }
 
@@ -262,40 +295,77 @@ mod tests {
     }
 
     fn all(s: &mut Swipe, x: f32) -> Option<Move> {
-        s.report(3, [(true, x - 0.1), (true, x), (true, x + 0.1), (true, 0.9)])
+        s.report(3, [(true, x - 10.0, 50.0), (true, x, 50.0), (true, x + 10.0, 50.0), (true, 90.0, 50.0)])
     }
     #[test]
-    fn a_swipe_goes_from_window_to_window() {
+    fn a_swipe_says_how_far_the_fingers_went() {
         let mut s = Swipe::default();
-        assert_eq!(all(&mut s, 0.4), None);
-        assert_eq!(all(&mut s, 0.5), None);
-        assert_eq!(all(&mut s, 0.53), Some(Move::Step(false)));
-        assert_eq!(all(&mut s, 0.53), None);
-        assert_eq!(all(&mut s, 0.39), Some(Move::Step(true)));
+        assert_eq!(all(&mut s, 40.0), None);
+        assert_eq!(all(&mut s, 42.5), Some(Move::By(2.5, 0.0)));
+        assert_eq!(all(&mut s, 42.5), None, "nobody moved");
+        assert_eq!(all(&mut s, 40.0), Some(Move::By(-2.5, 0.0)));
         // The fingers leave one after the other.
-        assert_eq!(s.report(3, [(true, 0.3), (true, 0.4), (false, 0.5)]), None);
-        assert_eq!(s.report(1, [(true, 0.1)]), None);
-        assert_eq!(s.report(1, [(false, 0.1)]), Some(Move::Lift));
+        assert_eq!(s.report(3, [(true, 30.0, 50.0), (true, 40.0, 50.0), (false, 50.0, 50.0)]), None);
+        assert_eq!(s.report(1, [(true, 10.0, 50.0)]), None);
+        assert_eq!(s.report(1, [(false, 10.0, 50.0)]), Some(Move::Lift));
     }
     /// The middle of the fingers on a real touchpad, where a thumb came down for a while.
     #[test]
     fn a_thumb_that_comes_and_goes() {
         let mut s = Swipe::default();
-        let recorded = [(3, 0.452), (4, 0.581), (4, 0.487), (4, 0.466), (4, 0.481), (3, 0.319), (3, 0.377), (3, 0.436), (3, 0.506), (3, 0.539), (3, 0.477), (3, 0.405), (4, 0.527), (4, 0.473)];
-        let steps: Vec<_> = recorded.into_iter().filter_map(|(n, x)| s.report(n, vec![(true, x); n as usize])).collect();
-        assert_eq!(steps, [Move::Step(false), Move::Step(true)]);
+        let recorded = [(3, 45.2), (4, 58.1), (4, 48.7), (4, 46.6), (4, 48.1), (3, 31.9), (3, 37.7), (3, 43.6), (3, 50.6), (3, 53.9), (3, 47.7), (3, 40.5), (4, 52.7), (4, 47.3)];
+        let moved: Vec<f32> =
+            recorded.into_iter().filter_map(|(n, x)| s.report(n, vec![(true, x, 50.0); n as usize])).map(|m| if let Move::By(dx, _) = m { (dx * 10.0).round() / 10.0 } else { 0.0 }).collect();
+        // Neither the thumb coming down and pressing harder nor it going away moves anything; the fingers in between do.
+        assert_eq!(moved, [-2.1, 1.5, 5.8, 5.9, 7.0, 3.3, -6.2, -7.2]);
     }
     #[test]
     fn fingers_that_are_reported_one_by_one() {
         let mut s = Swipe::default();
-        assert_eq!(s.report(0, [(true, 0.9)]), None, "came in halfway");
+        assert_eq!(s.report(0, [(true, 90.0, 50.0)]), None, "came in halfway");
         let mut frame = |x: f32, touches: bool| {
-            assert_eq!(s.report(3, [(touches, x - 0.1)]), None);
-            assert_eq!(s.report(0, [(touches, x)]), None);
-            s.report(0, [(touches, x + 0.1)])
+            assert_eq!(s.report(3, [(touches, x - 10.0, 50.0)]), None);
+            assert_eq!(s.report(0, [(touches, x, 50.0)]), None);
+            s.report(0, [(touches, x + 10.0, 50.0)])
         };
-        assert_eq!(frame(0.6, true), None);
-        assert_eq!(frame(0.45, true), Some(Move::Step(true)));
-        assert_eq!(frame(0.45, false), Some(Move::Lift));
+        assert_eq!(frame(60.0, true), None);
+        assert_eq!(frame(45.0, true), Some(Move::By(-15.0, 0.0)));
+        assert_eq!(frame(45.0, false), Some(Move::Lift));
+    }
+
+    /// Two rows of four, as the switcher lays them out.
+    fn grid() -> Vec<Rect> {
+        (0..8).map(|i| crate::rect(20.0 + (i % 4) as f32 * 330.0, 20.0 + (i / 4) as f32 * 238.0, 310.0, 218.0)).collect()
+    }
+    #[test]
+    fn the_pointer_goes_a_window_for_each_column_or_row_of_finger() {
+        let t = grid();
+        let mut p = Pointer::new(&t, 1).unwrap();
+        assert_eq!(p.by(&t, 3.0, 0.0), Some(1), "half a column is not the next one yet");
+        assert_eq!(p.by(&t, 3.2, 0.0), Some(2));
+        assert_eq!(p.by(&t, 0.0, 5.2), Some(6));
+        assert_eq!(p.by(&t, -6.2, -5.2), Some(1), "both at once");
+    }
+    #[test]
+    fn the_pointer_stops_at_the_edge_and_comes_straight_back() {
+        let t = grid();
+        let mut p = Pointer::new(&t, 1).unwrap();
+        assert_eq!(p.by(&t, 100.0, 0.0), Some(3));
+        assert_eq!(p.by(&t, 0.0, 100.0), Some(7));
+        // However far it went over, the way back starts at once.
+        assert_eq!(p.by(&t, -6.2, 0.0), Some(6));
+        assert_eq!(p.by(&t, -100.0, -100.0), Some(0));
+    }
+    #[test]
+    fn a_short_last_row_is_reached_from_above() {
+        // Four above, two in the middle below.
+        let mut t = grid();
+        t.truncate(6);
+        t[4].x = 350.0;
+        t[5].x = 680.0;
+        let mut p = Pointer::new(&t, 0).unwrap();
+        assert_eq!(p.by(&t, 0.0, 5.2), Some(4), "the nearest below");
+        let mut p = Pointer::new(&t, 3).unwrap();
+        assert_eq!(p.by(&t, 0.0, 5.2), Some(5));
     }
 }

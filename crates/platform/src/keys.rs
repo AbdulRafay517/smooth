@@ -29,6 +29,8 @@ pub enum Key {
     Switch(bool),
     /// Fingers on the touchpad do the same as Alt+Tab; true goes backwards.
     Swipe(bool),
+    /// Then they went on this far, right and down, in millimetres.
+    SwipeBy(f32, f32),
     /// Alt released: go to the chosen window.
     SwitchDone,
     /// A key pressed while the switcher is open.
