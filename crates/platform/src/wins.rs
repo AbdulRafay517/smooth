@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
@@ -477,6 +478,31 @@ pub fn shell_overlay(h: isize) -> bool {
 /// Windows itself says a full-screen game is running.
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
+}
+/// Says whether Windows is in Xbox mode, the full screen experience for games: now, and whenever that changes.
+/// Says nothing on a Windows that does not have it.
+pub fn watch_xbox(post: Post<bool>) {
+    type Active = unsafe extern "system" fn() -> BOOL;
+    type Changed = unsafe extern "system" fn(*const Watch);
+    type Register = unsafe extern "system" fn(Changed, *const Watch, *mut isize) -> HRESULT;
+    struct Watch(Active, Post<bool>);
+    unsafe extern "system" fn changed(w: *const Watch) {
+        let w = unsafe { &*w };
+        (w.1)(unsafe { (w.0)() }.as_bool());
+    }
+    unsafe {
+        // Older versions of Windows have no such library, so it cannot be linked.
+        let Ok(m) = LoadLibraryExW(w!("api-ms-win-gaming-experience-l1-1-0.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let Some(active) = GetProcAddress(m, s!("IsGamingFullScreenExperienceActive")) else { return };
+        let Some(register) = GetProcAddress(m, s!("RegisterGamingFullScreenExperienceChangeNotification")) else { return };
+        let active = std::mem::transmute::<unsafe extern "system" fn() -> isize, Active>(active);
+        let register = std::mem::transmute::<unsafe extern "system" fn() -> isize, Register>(register);
+        // Watched until the program ends, so it is never given back.
+        let watch: *const Watch = Box::leak(Box::new(Watch(active, post)));
+        let mut registration = 0;
+        let _ = register(changed, watch, &mut registration);
+        changed(watch);
+    }
 }
 /// Windows keeps a list of the games it has seen, for its Game Bar and Game Mode. It knows those that come from no shop
 /// and those that fill the screen with an ordinary window. `exe` is a full path in small letters.
