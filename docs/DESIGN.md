@@ -27,13 +27,14 @@ shell    state, views, input, and the loop that ties them together
 
 ## One screen
 
-Each monitor has a pair of windows covering all of it:
+Each monitor has a pair of windows:
 
-- the **showing** window has no redirection bitmap, holds the tree of visuals and lets every click through;
+- the **showing** window has no redirection bitmap, holds the tree of visuals and lets every click through. It is
+  as high as the bar, and covers the screen while anything else is open or moving, so that programs that let you pick a window find yours;
 - the **input** window is invisible and has a region cut to the islands and panels, so clicks elsewhere reach whatever is below.
 
-One pair per screen, however many islands there are, is what makes a pill able to grow into a panel without any window being
-resized. With *Floating panels* enabled, the same pair draws the panel separately and leaves the islands in place.
+One pair per screen, however many islands there are, is what makes a pill able to grow into a panel without its window
+changing size on the way: it has the whole screen before the first frame and until the last. With *Floating panels* enabled, the same pair draws the panel separately and leaves the islands in place.
 Neither window ever takes part in Alt+Tab, Win+Tab or “show desktop”.
 
 Above the painted content come live window pictures from the window manager (`compose/thumbs.rs`).

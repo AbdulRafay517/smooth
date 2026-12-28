@@ -21,6 +21,7 @@ use windows::core::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
+use windows_numerics::{Vector2, Vector3};
 
 /// Something open on a screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +64,16 @@ pub fn panel_owner(w: &What) -> Option<Island> {
 }
 pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
+}
+
+/// Room around the bar for its shadow, for magnified apps and for the light where the pointer calls it.
+const REACH: f32 = 40.0;
+
+/// Tie what is drawn to the edge of the window that stays where it is when its height changes.
+fn pin(desk: &ContainerVisual, edge: Edge, h: i32) -> Result<()> {
+    let (part, y) = if edge == Edge::Bottom { (1.0, -h as f32) } else { (0.0, 0.0) };
+    desk.SetRelativeOffsetAdjustment(Vector3 { X: 0.0, Y: part, Z: 0.0 })?;
+    desk.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 })
 }
 
 /// How much of the bar a screen shows.
@@ -133,6 +144,11 @@ pub struct Overlay {
     pub scale: f32,
     pub ctx: Ctx,
     pub show: isize,
+    /// How much of the screen `show` covers, from the edge of the bar.
+    show_h: i32,
+    /// Holds everything at its place on the screen, whatever the height of `show`.
+    desk: ContainerVisual,
+    edge: Edge,
     pub input: isize,
     pub input_bounds: (i32, i32, i32, i32),
     gfx: Rc<Gfx>,
@@ -191,18 +207,25 @@ impl Overlay {
         // Not the topmost layer: live pictures of windows go above it.
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
         let root = c.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&root)?;
+        let desk = c.CreateContainerVisual()?;
+        root.Children()?.InsertAtTop(&desk)?;
+        pin(&desk, st.cfg.bar.edge, m.h)?;
         let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
         let glow = st.pal.accent;
         let touch = Touch::new(gfx, (620.0 * scale, 150.0 * scale), glow.alpha(0.55))?;
-        root.Children()?.InsertAtTop(&touch.visual)?;
-        root.Children()?.InsertAtTop(&bars)?;
-        root.Children()?.InsertAtTop(&panels)?;
+        desk.Children()?.InsertAtTop(&touch.visual)?;
+        desk.Children()?.InsertAtTop(&bars)?;
+        desk.Children()?.InsertAtTop(&panels)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
             scale,
             show,
+            show_h: m.h,
+            desk,
+            edge: st.cfg.bar.edge,
             input,
             input_bounds: (0, 0, 1, 1),
             gfx: gfx.clone(),
@@ -342,6 +365,12 @@ impl Overlay {
             if let Some(p) = places.iter_mut().find(|p| p.0 == i) {
                 p.1.x = x - p.1.w / 2.0;
             }
+        }
+        if self.edge != st.cfg.bar.edge {
+            self.edge = st.cfg.bar.edge;
+            // The whole screen is the same from both edges.
+            self.span(self.m.h);
+            pin(&self.desk, self.edge, self.m.h)?;
         }
         let bottom = st.cfg.bar.edge == Edge::Bottom;
         let edge = if bottom { (0.5, 1.0) } else { (0.5, 0.0) };
@@ -874,6 +903,32 @@ impl Overlay {
         win::visible(self.input, !gone);
     }
 
+    fn span(&mut self, h: i32) {
+        if h != self.show_h {
+            self.show_h = h;
+            let y = if self.edge == Edge::Bottom { self.m.h - h } else { 0 };
+            win::place(self.show, self.m.x, self.m.y + y, self.m.w, h);
+        }
+    }
+    /// Cover no more of the screen than what is drawn needs. Whoever lets you pick a window, like the Snipping Tool,
+    /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
+    fn fit(&mut self, now: Instant) -> Option<Instant> {
+        let open = [&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
+            || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
+            || !self.leaving.is_empty()
+            || !self.fading_drags.is_empty()
+            || self.shot_flight.is_some()
+            || self.held.is_some()
+            || self.target.iter().flatten().any(|f| f.at().is_some());
+        let tallest = self.bar.iter().map(|b| if self.edge == Edge::Bottom { self.ctx.h - b.1.rect.y } else { b.1.rect.bottom() }).fold(layout::STRIP, f32::max);
+        let rest = (!open).then(|| ((tallest + REACH) * self.scale).ceil() as i32);
+        let left = self.bar.iter().map(|b| b.1.glass.left(now)).max().unwrap_or_default();
+        let h = |still| smooth_core::layout::show_height(self.show_h, rest, self.m.h, still);
+        let (to, then) = (h(left.is_zero()), h(true));
+        self.span(to);
+        (to != then).then(|| now + left)
+    }
+
     /// Finish what was scheduled. Returns when to look again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;
@@ -918,6 +973,7 @@ impl Overlay {
             win::visible(self.show, false);
         }
         soon(self.hide_at);
+        soon(self.fit(now));
         next
     }
     pub fn raise(&self) {
