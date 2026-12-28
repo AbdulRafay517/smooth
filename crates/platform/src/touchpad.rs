@@ -191,15 +191,17 @@ impl Pad {
             let mut values = vec![HIDP_VALUE_CAPS::default(); n as usize];
             HidP_GetValueCaps(HidP_Input, values.as_mut_ptr(), &mut n, p).ok().ok()?;
             values.truncate(n as usize);
-            let usage = |c: &HIDP_VALUE_CAPS| if c.IsRange { c.Anonymous.Range.UsageMin } else { c.Anonymous.NotRange.Usage };
+            // Both axes may be declared together, as a range.
+            let is = |c: &HIDP_VALUE_CAPS, axis: u16| {
+                c.UsagePage == GENERIC && if c.IsRange { (c.Anonymous.Range.UsageMin..=c.Anonymous.Range.UsageMax).contains(&axis) } else { c.Anonymous.NotRange.Usage == axis }
+            };
             let range = |link: u16, axis: u16| {
                 values
                     .iter()
-                    .find(|c| c.UsagePage == GENERIC && usage(c) == axis && c.LinkCollection == link && c.LogicalMax > c.LogicalMin)
+                    .find(|c| is(c, axis) && c.LinkCollection == link && c.LogicalMax > c.LogicalMin)
                     .map(|c| (c.LogicalMin, c.LogicalMax, millimetres(c, if axis == X { 105.0 } else { 70.0 })))
             };
-            let fingers =
-                values.iter().filter(|c| c.UsagePage == GENERIC && usage(c) == X).filter_map(|c| Some((c.LinkCollection, range(c.LinkCollection, X)?, range(c.LinkCollection, Y)?))).collect();
+            let fingers = values.iter().filter(|c| is(c, X)).filter_map(|c| Some((c.LinkCollection, range(c.LinkCollection, X)?, range(c.LinkCollection, Y)?))).collect();
             Some(Pad { device: device.0 as isize, data, fingers })
         }
     }

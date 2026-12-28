@@ -1133,9 +1133,7 @@ impl App {
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
         if n > 0 {
-            let to = self.st.selected as isize + by;
-            // Tab goes round; fingers stop at the end, so a long swipe cannot overshoot onto the first window again.
-            self.st.selected = if keys::SWIPING.load(Relaxed) { to.clamp(0, n as isize - 1) } else { to.rem_euclid(n as isize) } as usize;
+            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
             self.dirty |= topic::VIEW;
         }
     }
@@ -1195,7 +1193,7 @@ impl App {
         self.filter_switcher();
     }
     /// The fingers move a pointer over the windows, as in the switcher of Windows. Until the switcher is there, what they do
-    /// waits.
+    /// waits; if they leave before that, the swipe was one step.
     fn swipe_by(&mut self, dx: f32, dy: f32) {
         self.pending = (self.pending.0 + dx, self.pending.1 + dy);
         if self.panel() != Some(&What::Switcher) {
@@ -1204,7 +1202,8 @@ impl App {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
         let tiles: Vec<Rect> = s.page.out.spots.iter().map(|s| s.r).collect();
-        let Some(mut p) = self.fingers.or_else(|| Pointer::new(&tiles, self.st.selected)) else { return };
+        // The keyboard or the mouse may have chosen another window in the meantime. Then the fingers go on from there.
+        let Some(mut p) = self.fingers.filter(|p| p.over(&tiles) == Some(self.st.selected)).or_else(|| Pointer::new(&tiles, self.st.selected)) else { return };
         let (dx, dy) = std::mem::take(&mut self.pending);
         if let Some(i) = p.by(&tiles, dx, dy).filter(|i| *i != self.st.selected) {
             self.st.selected = i;
